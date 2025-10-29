@@ -1,140 +1,160 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
-
+#include <stdint.h>
 #include "Utils.h"
 #include "ArvorePatricia.h"
+#include "OperacoesRoteamento/0_struct_Router.h"
+#include "OperacoesRoteamento/1_rotinasRoteamento.h"
 
-// converte ip dotted-decimal para string binaria (apenas os primeiros prefixLen bits)
-void ipParaBinPrefix(const char* ip, char* out, int prefixLen){
-    int a,b,c,d;
-    sscanf(ip, "%d.%d.%d.%d", &a,&b,&c,&d);
-    unsigned int val = ((unsigned int)a<<24) | ((unsigned int)b<<16) | ((unsigned int)c<<8) | (unsigned int)d;
-    for(int i=0;i<prefixLen;i++){
-        int bitPos = 31 - i; // do msb para lsb
-        out[i] = ((val >> bitPos) & 1) ? '1' : '0';
-    }
-    out[prefixLen] = '\0';
-}
+static void bitsPrefixoParaDotted(const char *bits, int len, char *out, size_t outSize)
+{
+    /* octets armazenam os 4 bytes do endereço IPv4 */
+    unsigned char octets[4] = {0, 0, 0, 0};
 
-typedef struct Router{
-    char nome[32];
-    char redeDotted[32];
-    int prefixo;
-    pDPatricia tabela;
-} Router;
+    /* Máscaras explícitas do bit mais significativo (128) ao menos (1)
+       para evitar pensar em shifts durante a leitura do código. */
+    const unsigned char mascara[8] = {128, 64, 32, 16, 8, 4, 2, 1};
 
-// estrutura de topologia: arvore de roteadores
-typedef struct RouterNode{
-    Router *r;
-    struct RouterNode* left;
-    struct RouterNode* right;
-} RouterNode;
-
-RouterNode* criarNode(Router* r){
-    RouterNode* n = malloc(sizeof(RouterNode));
-    n->r = r; n->left = NULL; n->right = NULL; return n;
-}
-
-void desenhaTopologiaRec(RouterNode* n, int depth){
-    if(n==NULL) return;
-    for(int i=0;i<depth;i++) printf("  ");
-    printf("%s (%s/%d)\n", n->r->nome, n->r->redeDotted, n->r->prefixo);
-    desenhaTopologiaRec(n->left, depth+1);
-    desenhaTopologiaRec(n->right, depth+1);
-}
-
-void montaTabelaLocal(Router* r, char redes[][32], int prefixos[], int qtd){
-    for(int i=0;i<qtd;i++){
-        char bin[33];
-        ipParaBinPrefix(redes[i], bin, prefixos[i]);
-        incluirInfoPatriciaComNextHop(r->tabela, bin, prefixos[i], "local");
-    }
-}
-
-int main(){
-    // cria 3 roteadores com redes de exemplo
-    Router r1, r2, r3;
-    strcpy(r1.nome, "Roteador_A"); strcpy(r1.redeDotted, "192.168.1.0"); r1.prefixo = 24; r1.tabela = criarArvorePatricia();
-    strcpy(r2.nome, "Roteador_B"); strcpy(r2.redeDotted, "10.0.0.0"); r2.prefixo = 8; r2.tabela = criarArvorePatricia();
-    strcpy(r3.nome, "Roteador_C"); strcpy(r3.redeDotted, "172.16.0.0"); r3.prefixo = 16; r3.tabela = criarArvorePatricia();
-
-    // redes locais de cada roteador (podem ter varios prefixos)
-    char redes1[3][32] = {"192.168.1.0","192.168.2.0","192.168.3.0"};
-    int pref1[3] = {24,24,24};
-
-    char redes2[3][32] = {"10.0.0.0","10.1.0.0","10.2.0.0"};
-    int pref2[3] = {8,16,16};
-
-    char redes3[3][32] = {"172.16.0.0","172.17.0.0","172.18.0.0"};
-    int pref3[3] = {16,16,16};
-
-    montaTabelaLocal(&r1, redes1, pref1, 3);
-    montaTabelaLocal(&r2, redes2, pref2, 3);
-    montaTabelaLocal(&r3, redes3, pref3, 3);
-
-    // adiciona rotas em R1 apontando para outros roteadores (exemplo de encaminhamento)
-    // R1 conhece que para 10.0.0.0/8 deve encaminhar para Roteador_B
-    char bin10[33]; ipParaBinPrefix("10.0.0.0", bin10, 8);
-    incluirInfoPatriciaComNextHop(r1.tabela, bin10, 8, "Roteador_B");
-    // R1 encaminha redes 172.16.0.0/16 para Roteador_C
-    char bin172[33]; ipParaBinPrefix("172.16.0.0", bin172, 16);
-    incluirInfoPatriciaComNextHop(r1.tabela, bin172, 16, "Roteador_C");
-
-    // constrói topologia em arvore: r1 raiz, r2 e r3 filhos
-    RouterNode* root = criarNode(&r1);
-    root->left = criarNode(&r2);
-    root->right = criarNode(&r3);
-
-    printf("\n=== Topologia de Rede ===\n");
-    desenhaTopologiaRec(root, 0);
-
-    // desenha tabelas
-    printf("\n-- Tabela do %s --\n", r1.nome); desenhaArvorePatricia(r1.tabela);
-    printf("\n-- Tabela do %s --\n", r2.nome); desenhaArvorePatricia(r2.tabela);
-    printf("\n-- Tabela do %s --\n", r3.nome); desenhaArvorePatricia(r3.tabela);
-
-    // simula roteamento de alguns pacotes (usa LPM e next-hop para encaminhar)
-    char* destinos[] = {"192.168.2.15","10.1.5.6","172.18.4.5","8.8.8.8"};
-    int q = 4;
-
-    printf("\n=== Simulacao de Roteamento (LPM + next-hop) ===\n");
-    for(int i=0;i<q;i++){
-        printf("\nPacote para %s:\n", destinos[i]);
-        // inicia em R1 (origem)
-        Router* atual = &r1;
-        int passos = 0;
-        int entregue = 0;
-        while(passos < 10 && !entregue){
-            passos++;
-            char destBits[33]; ipParaBinPrefix(destinos[i], destBits, 32);
-            pNohPatricia melhor = buscarMelhorPrefixoPatricia(atual->tabela, destBits, 32);
-            if(melhor == NULL){
-                printf("No %s: sem rota -> encerra\n", atual->nome); break;
-            }
-            // converte prefixo encontrado para dotted.decimal/len
-            char prefBuf[64];
-            unsigned int val = 0;
-            for(int b=0;b<melhor->tamanho && b<32;b++) if(melhor->chave[b]=='1') val |= (1u << (31-b));
-            int A=(val>>24)&0xFF, B=(val>>16)&0xFF, C=(val>>8)&0xFF, D=val&0xFF;
-            snprintf(prefBuf, sizeof(prefBuf), "%d.%d.%d.%d/%d", A,B,C,D, melhor->tamanho);
-
-            if(strcmp(melhor->nextHop, "local") == 0){
-                printf("Entregue no %s (prefixo local %s)\n", atual->nome, prefBuf);
-                entregue = 1; break;
-            } else {
-                // mostra rota e de onde sai/para onde vai
-                printf("Saindo de %s -> indo para %s (via prefixo %s)\n", atual->nome, melhor->nextHop, prefBuf);
-                // encontra o router com esse nome
-                Router* proximo = NULL;
-                if(strcmp(melhor->nextHop, r2.nome)==0) proximo = &r2;
-                else if(strcmp(melhor->nextHop, r3.nome)==0) proximo = &r3;
-                else if(strcmp(melhor->nextHop, r1.nome)==0) proximo = &r1;
-                if(proximo == NULL){ printf("Next-hop %s desconhecido -> drop\n", melhor->nextHop); break; }
-                atual = proximo;
+    /* Para cada octeto (0..3) e para cada bit dentro do octeto (0..7)
+       verificamos se existe esse bit no prefixo (bitIndex < len) e,
+       se for '1', ligamos o respectivo bit no octeto usando a máscara.
+    */
+    for (int oct = 0; oct < 4; ++oct) {
+        for (int bit = 0; bit < 8; ++bit) {
+            int bitIndex = oct * 8 + bit; /* índice global do bit no prefixo */
+            if (bitIndex >= len) break;   /* não há mais bits relevantes */
+            if (bits[bitIndex] == '1') {
+                octets[oct] |= mascara[bit];
             }
         }
-        if(!entregue) printf("Nao entregue apos tentativas\n");
+    }
+
+    /* Escreve no buffer de saída no formato A.B.C.D/len */
+    snprintf(out, outSize, "%u.%u.%u.%u/%d",
+             (unsigned)octets[0], (unsigned)octets[1],
+             (unsigned)octets[2], (unsigned)octets[3], len);
+}
+
+int main()
+{
+    /* --- Inicializa roteadores --- */
+    Roteador roteador1, roteador2, roteador3;
+
+    strcpy(roteador1.nome, "Roteador_A");
+    strcpy(roteador1.redeDotted, "192.168.1.0");
+    roteador1.prefixo = 24;
+    roteador1.tabela = criarArvorePatricia();
+
+    strcpy(roteador2.nome, "Roteador_B");
+    strcpy(roteador2.redeDotted, "10.0.0.0");
+    roteador2.prefixo = 8;
+    roteador2.tabela = criarArvorePatricia();
+
+    strcpy(roteador3.nome, "Roteador_C");
+    strcpy(roteador3.redeDotted, "172.16.0.0");
+    roteador3.prefixo = 16;
+    roteador3.tabela = criarArvorePatricia();
+
+    /* --- Redes locais (podem ter varios prefixos) --- */
+    char redes1[3][32] = { "192.168.1.0", "192.168.2.0", "192.168.3.0" };
+    int  pref1[3]       = { 24, 24, 24 };
+
+    char redes2[3][32] = { "10.0.0.0", "10.1.0.0", "10.2.0.0" };
+    int  pref2[3]       = { 8, 16, 16 };
+
+    char redes3[3][32] = { "172.16.0.0", "172.17.0.0", "172.18.0.0" };
+    int  pref3[3]       = { 16, 16, 16 };
+
+    montaTabelaLocal(&roteador1, redes1, pref1, 3);
+    montaTabelaLocal(&roteador2, redes2, pref2, 3);
+    montaTabelaLocal(&roteador3, redes3, pref3, 3);
+
+    /* --- Rotas externas em R1 (next-hops) --- */
+    char bin10[33];
+    ipParaBinPrefix("10.0.0.0", bin10, 8);
+    incluirInfoPatriciaComNextHop(roteador1.tabela, bin10, 8, "Roteador_B");
+
+    char bin172[33];
+    ipParaBinPrefix("172.16.0.0", bin172, 16);
+    incluirInfoPatriciaComNextHop(roteador1.tabela, bin172, 16, "Roteador_C");
+
+    /* --- Topologia em arvore --- */
+    NodoRoteador *raiz = criarNodo(&roteador1);
+    raiz->left  = criarNodo(&roteador2);
+    raiz->right = criarNodo(&roteador3);
+
+    printf("\n=== Topologia de Rede ===\n");
+    desenhaTopologiaRec(raiz, 0);
+
+    /* --- Desenha tabelas --- */
+    printf("\n-- Tabela do %s --\n", roteador1.nome);
+    desenhaArvorePatricia(roteador1.tabela);
+
+    printf("\n-- Tabela do %s --\n", roteador2.nome);
+    desenhaArvorePatricia(roteador2.tabela);
+
+    printf("\n-- Tabela do %s --\n", roteador3.nome);
+    desenhaArvorePatricia(roteador3.tabela);
+
+    /* --- Simulacao de roteamento*/
+    char *destinos[] = { "192.168.2.15", "10.1.5.6", "172.18.4.5", "8.8.8.8" };
+    const int q = 4;
+
+    printf("\n=== Simulacao de Roteamento (LPM + next-hop) ===\n");
+
+    for (int i = 0; i < q; ++i) {
+        printf("\nPacote para %s:\n", destinos[i]);
+
+            Roteador *atual = &roteador1; /* origem */
+        int passos = 0;
+        int entregue = 0;
+
+        while (passos < 10 && !entregue) {
+            ++passos;
+
+            char destBits[33];
+            ipParaBinPrefix(destinos[i], destBits, 32);
+
+            pNohPatricia melhor = buscarMelhorPrefixoPatricia(atual->tabela, destBits, 32);
+            if (melhor == NULL) {
+                printf("No %s: sem rota -> encerra\n", atual->nome);
+                break;
+            }
+
+            /* converte prefixo encontrado para dotted.decimal/len */
+            char prefBuf[64];
+            bitsPrefixoParaDotted(melhor->chave, melhor->tamanho, prefBuf, sizeof(prefBuf));
+
+            if (strcmp(melhor->nextHop, "local") == 0) {
+                printf("Entregue no %s (prefixo local %s)\n", atual->nome, prefBuf);
+                entregue = 1;
+                break;
+            }
+
+            /* encaminha para next-hop */
+            printf("Saindo de %s -> indo para %s (via prefixo %s)\n", atual->nome, melhor->nextHop, prefBuf);
+
+            Roteador *proximo = NULL;
+            if (strcmp(melhor->nextHop, roteador2.nome) == 0) {
+                proximo = &roteador2;
+            } else if (strcmp(melhor->nextHop, roteador3.nome) == 0) {
+                proximo = &roteador3;
+            } else if (strcmp(melhor->nextHop, roteador1.nome) == 0) {
+                proximo = &roteador1;
+            }
+
+            if (proximo == NULL) {
+                printf("Next-hop %s desconhecido -> drop\n", melhor->nextHop);
+                break;
+            }
+
+            atual = proximo;
+        }
+
+        if (!entregue) {
+            printf("Nao entregue apos tentativas\n");
+        }
     }
 
     return 0;
